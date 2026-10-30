@@ -1,0 +1,25 @@
+[project]
+name = "tubescribe"
+version = "1.0.0"
+description = "On-demand macOS helper for the Tubescribe userscript: yt-dlp + ffmpeg downloads, TypeWhisper transcripts"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Romain Jochum" }]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Romain-Jochum/tubescribe"
+Issues = "https://github.com/Romain-Jochum/tubescribe/issues"
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "RUF", "C90", "PL"]
+# S603/S607: argv lists only, every user-supplied value is regex-validated first. S310: fixed local http URL.
+ignore = ["S603", "S607", "S310", "PLR2004", "PLR0913"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_*.py" = ["S101", "S108", "PT009", "PT027"]

@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Lint helper
+        run: uvx ruff check helper tests && uvx ruff format --check helper tests
+      - name: Test helper
+        run: PYTHONPATH=helper uv run --no-project --python 3.12 python -m unittest discover -s tests -v
+      - name: Test userscript
+        run: node --check tubescribe.user.js && node --test tests/*.test.js
