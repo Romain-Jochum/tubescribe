@@ -1,7 +1,14 @@
 // Unit tests for the pure functions of the userscript. Run: node --test tests/*.test.js
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { extractPlayerResponse, streamSizes, formatBytes } = require('../tubescribe.user.js');
+const {
+  extractPlayerResponse,
+  streamSizes,
+  formatBytes,
+  parseVideoId,
+  parseActiveJob,
+  shouldRetryPoll,
+} = require('../tubescribe.user.js');
 
 const playerResponse = {
   videoDetails: { videoId: 'aqz-KE-bpKQ', lengthSeconds: '635' },
@@ -46,4 +53,64 @@ test('formatBytes uses decimal MB/GB with one decimal like Finder', () => {
   assert.equal(formatBytes(245_349_000), '245.3 MB');
   assert.equal(formatBytes(1_960_000_000), '2.0 GB');
   assert.equal(formatBytes(null), null);
+});
+
+test('extractPlayerResponse handles alternate spacing, malformed JSON, and multiple assignments', () => {
+  const wrong = { videoDetails: { videoId: 'jNQXAC9IVRw' } };
+  const right = { videoDetails: { videoId: 'aqz-KE-bpKQ', title: 'ok' } };
+  const html = `<script>var ytInitialPlayerResponse = ${JSON.stringify(wrong)};var ytInitialPlayerResponse=${JSON.stringify(right)};</script>`;
+  assert.deepEqual(extractPlayerResponse(html, 'aqz-KE-bpKQ'), right);
+  const malformedFirst = `<script>var ytInitialPlayerResponse = {bad json};var ytInitialPlayerResponse=${JSON.stringify(right)};</script>`;
+  assert.deepEqual(extractPlayerResponse(malformedFirst, 'aqz-KE-bpKQ'), right);
+});
+
+test('streamSizes falls back to muxed formats when a quality is absent from adaptiveFormats', () => {
+  const muxedOnly = {
+    videoDetails: { videoId: 'aqz-KE-bpKQ', lengthSeconds: '100' },
+    streamingData: {
+      formats: [{ itag: 18, mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"', qualityLabel: '360p', contentLength: '5000000' }],
+      adaptiveFormats: [{ itag: 140, mimeType: 'audio/mp4; codecs="mp4a.40.2"', contentLength: '1000000' }],
+    },
+  };
+  assert.deepEqual(streamSizes(muxedOnly), {
+    audio: 1000000,
+    360: 5000000,
+  });
+});
+
+test('parseVideoId supports /watch and /live and rejects /shorts and invalid ids', () => {
+  assert.equal(parseVideoId('/watch', '?v=aqz-KE-bpKQ'), 'aqz-KE-bpKQ');
+  assert.equal(parseVideoId('/watch', '?list=PL123&v=jNQXAC9IVRw'), 'jNQXAC9IVRw');
+  assert.equal(parseVideoId('/live/aqz-KE-bpKQ', ''), 'aqz-KE-bpKQ');
+  assert.equal(parseVideoId('/live/aqz-KE-bpKQ/', '?feature=share'), 'aqz-KE-bpKQ');
+  assert.equal(parseVideoId('/shorts/aqz-KE-bpKQ', ''), null);
+  assert.equal(parseVideoId('/watch', '?v=short'), null);
+  assert.equal(parseVideoId('/', ''), null);
+});
+
+test('parseActiveJob accepts { id, videoId } and legacy bare string ids', () => {
+  assert.deepEqual(parseActiveJob({ id: 'abc123', videoId: 'aqz-KE-bpKQ' }), {
+    id: 'abc123',
+    videoId: 'aqz-KE-bpKQ',
+  });
+  assert.deepEqual(parseActiveJob({ id: 'abc123', videoId: 'bad' }), {
+    id: 'abc123',
+    videoId: null,
+  });
+  assert.deepEqual(parseActiveJob('abc123'), { id: 'abc123', videoId: null });
+  assert.equal(parseActiveJob(null), null);
+  assert.equal(parseActiveJob(''), null);
+  assert.equal(parseActiveJob({}), null);
+});
+
+test('shouldRetryPoll retries transient errors up to 5 attempts and stops on 404', () => {
+  assert.equal(shouldRetryPoll(Object.assign(new Error('timeout'), { transient: true }), 1), true);
+  assert.equal(shouldRetryPoll(Object.assign(new Error('server'), { status: 502 }), 4), true);
+  assert.equal(shouldRetryPoll(Object.assign(new Error('unreachable'), { status: 0 }), 0), true);
+  assert.equal(shouldRetryPoll(Object.assign(new Error('request timeout'), { status: 408 }), 0), true);
+  assert.equal(shouldRetryPoll(Object.assign(new Error('rate limit'), { status: 429 }), 0), true);
+  assert.equal(shouldRetryPoll(Object.assign(new Error('timeout'), { transient: true }), 5), false);
+  assert.equal(shouldRetryPoll(Object.assign(new Error('not found'), { status: 404 }), 0), false);
+  assert.equal(shouldRetryPoll(Object.assign(new Error('bad request'), { status: 400 }), 0), false);
+  assert.equal(shouldRetryPoll(Object.assign(new Error('forbidden'), { status: 403 }), 0), false);
 });

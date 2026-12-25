@@ -14,6 +14,7 @@ preflight, and this server never answers one, so ordinary web pages cannot drive
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
@@ -32,6 +33,7 @@ import uuid
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -45,9 +47,28 @@ MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$")
 JOB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 TYPEWHISPER_MAX_BYTES = 256 * 1024 * 1024
 TYPEWHISPER_TIMEOUT_S = 3600
+DOWNLOAD_TIMEOUT_S = 3600
+FFMPEG_TIMEOUT_S = 600
+MAX_BODY_BYTES = 10_000
 IDLE_S = 60
 AGENT_LABEL = "io.github.romain-jochum.tubescribe"
 OUTPUT_TEMPLATE = "%(title).150B [%(id)s].%(ext)s"
+ACTIVE_STATES = frozenset({"queued", "downloading", "processing", "transcribing"})
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+AUDIO_CONTENT_TYPES = {
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".mp3": "audio/mpeg",
+    ".webm": "audio/webm",
+    ".opus": "audio/webm",
+    ".ogg": "audio/ogg",
+    ".wav": "audio/wav",
+}
+
+
+def _log(msg: str) -> None:
+    stamp = datetime.now(UTC).isoformat(timespec="seconds")
+    print(f"[{stamp}] [tubescribe] {msg}", file=sys.stderr, flush=True)
 
 
 class BadRequest(ValueError):
@@ -66,7 +87,10 @@ class Config:
     ytdlp: str
     node: str | None
     state_dir: Path
+    ffmpeg: str = "ffmpeg"
     idle_s: int = IDLE_S
+    download_timeout_s: int = DOWNLOAD_TIMEOUT_S
+    ffmpeg_timeout_s: int = FFMPEG_TIMEOUT_S
 
 
 @dataclass(frozen=True)
@@ -132,8 +156,68 @@ def parse_job_request(body: object) -> JobSpec:
     return JobSpec(video_id, mode, transcribe, model, language)
 
 
+def strip_ansi(text: str) -> str:
+    return ANSI_RE.sub("", text)
+
+
+def classify_ytdlp_error(raw: str) -> str:
+    lower = raw.lower()
+    network_tokens = (
+        "errno 61",
+        "connection refused",
+        "nodename nor servname",
+        "name or service not known",
+        "temporary failure in name resolution",
+    )
+    if any(tok in lower for tok in network_tokens):
+        return f"Cannot reach YouTube (DNS/host block or network refused). {raw}"
+    if any(tok in lower for tok in ("sign in to confirm", "not a bot", "cookies", "age-restricted")):
+        return f"YouTube requires authentication/cookies or flagged this request. {raw}"
+    extract_tokens = (
+        "http error 403",
+        "forbidden",
+        "javascript runtime",
+        "ejs",
+        "n challenge",
+        "signature extraction",
+        "unable to extract",
+    )
+    if any(tok in lower for tok in extract_tokens):
+        return f"YouTube extraction failed (403/JS challenge); updating yt-dlp may fix it. {raw}"
+    return raw
+
+
+def audio_content_type(path: Path) -> str:
+    return AUDIO_CONTENT_TYPES.get(path.suffix.lower(), "application/octet-stream")
+
+
+def parse_content_length(raw: str | None) -> int:
+    if raw is None or raw == "":
+        return 0
+    try:
+        length = int(raw)
+    except ValueError as exc:
+        raise BadRequest("Content-Length must be an integer") from exc
+    if length < 0:
+        raise BadRequest("Content-Length must be non-negative")
+    if length > MAX_BODY_BYTES:
+        raise BadRequest("request body too large")
+    return length
+
+
 def ytdlp_args(spec: JobSpec, out_dir: Path, ytdlp: str, node: str | None) -> list[str]:
-    args = [ytdlp, "--no-playlist", "--newline", "--progress"]
+    args = [
+        ytdlp,
+        "--no-playlist",
+        "--no-color",
+        "--no-simulate",
+        "--newline",
+        "--progress",
+        "--socket-timeout", "30",
+        "--retries", "3",
+        "--fragment-retries", "3",
+        "--file-access-retries", "3",
+    ]  # fmt: skip
     if node:
         args += ["--js-runtimes", f"node:{node}"]
     args += [
@@ -141,11 +225,12 @@ def ytdlp_args(spec: JobSpec, out_dir: Path, ytdlp: str, node: str | None) -> li
         "-o", OUTPUT_TEMPLATE,
         "--progress-template", "download:TSPROG %(progress.downloaded_bytes)s %(progress.total_bytes)s "
         "%(progress.total_bytes_estimate)s",
+        "--print", "TSMETA %(.{id,title,channel,upload_date,webpage_url,duration})j",
+        "--print", "TSPLAN %(filename)s",
         "--print", "after_move:TSFILE %(filepath)s",
-        "--print", "after_move:TSMETA %(.{id,title,channel,upload_date,webpage_url,duration})j",
     ]  # fmt: skip
     if spec.mode == "audio":
-        args += ["-f", "ba[ext=m4a]/ba", "-x", "--audio-format", "m4a"]
+        args += ["-f", "ba[ext=m4a]/ba/b", "-x", "--audio-format", "m4a"]
     else:
         args += ["-f", "bv*+ba/b", "-S", f"res:{spec.mode},vcodec:h264,acodec:aac", "--merge-output-format", "mp4"]
     return [*args, spec.url]
@@ -218,24 +303,37 @@ def _clock(seconds: float) -> str:
     return f"{total // 3600}:{total % 3600 // 60:02d}:{total % 60:02d}"
 
 
+def _safe_float(value: object, default: float = 0.0) -> float:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
 def render_markdown(meta: dict, result: dict) -> str:
-    lines = [f"# {meta.get('title') or meta.get('id')}", ""]
+    meta = meta if isinstance(meta, dict) else {}
+    result = result if isinstance(result, dict) else {}
+    lines = [f"# {meta.get('title') or meta.get('id') or 'Transcript'}", ""]
     lines.append(f"- Source: <{meta.get('webpage_url')}>")
     if meta.get("channel"):
         lines.append(f"- Channel: {meta['channel']}")
     date = meta.get("upload_date") or ""
-    if len(date) == 8:
+    if isinstance(date, str) and len(date) == 8:
         lines.append(f"- Uploaded: {date[:4]}-{date[4:6]}-{date[6:]}")
-    if meta.get("duration"):
-        lines.append(f"- Duration: {_clock(meta['duration'])}")
+    duration = _safe_float(meta.get("duration"), -1.0)
+    if duration > 0:
+        lines.append(f"- Duration: {_clock(duration)}")
     if result.get("engine") or result.get("model"):
         engine = " / ".join(str(result[k]) for k in ("engine", "model") if result.get(k))
         language = f" (language: {result['language']})" if result.get("language") else ""
         lines.append(f"- Transcribed with: {engine}{language}")
     lines += ["", "## Transcript", ""]
-    segments = [s for s in result.get("segments") or [] if str(s.get("text", "")).strip()]
+    raw_segments = result.get("segments") if isinstance(result.get("segments"), list) else []
+    segments = [s for s in raw_segments if isinstance(s, dict) and str(s.get("text", "")).strip()]
     if segments:
-        body = "\n\n".join(f"[{_clock(float(s.get('start', 0)))}] {' '.join(str(s['text']).split())}" for s in segments)
+        body = "\n\n".join(
+            f"[{_clock(_safe_float(s.get('start', 0)))}] {' '.join(str(s['text']).split())}" for s in segments
+        )
     else:
         body = " ".join(str(result.get("text", "")).split()) or "_(TypeWhisper returned no text)_"
     lines.append(body)
@@ -328,6 +426,8 @@ def activated_socket() -> socket.socket | None:
     if activate(b"Listeners", ctypes.byref(fds), ctypes.byref(count)) != 0 or count.value == 0:
         return None
     try:
+        for i in range(1, count.value):
+            os.close(fds[i])
         return socket.socket(fileno=fds[0])
     finally:
         libsystem.free(fds)
@@ -336,45 +436,141 @@ def activated_socket() -> socket.socket | None:
 # ---------------------------------------------------------------- side effects
 
 
+def _resolve_skipped_file(planned_path: Path | None, out_dir: Path, mode: str) -> Path | None:
+    if planned_path is None:
+        return None
+    base = planned_path if planned_path.is_absolute() else out_dir / planned_path
+    expected_ext = ".m4a" if mode == "audio" else ".mp4"
+    for candidate in (base, base.with_suffix(expected_ext)):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _kill_proc(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is None:
+        with contextlib.suppress(OSError):
+            proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
+
+
+@dataclass
+class _DownloadState:
+    tail: deque[str] = field(default_factory=lambda: deque(maxlen=30))
+    errors: deque[str] = field(default_factory=lambda: deque(maxlen=10))
+    warnings: deque[str] = field(default_factory=lambda: deque(maxlen=10))
+    file_path: Path | None = None
+    planned_path: Path | None = None
+    meta: dict | None = None
+    last_pct: float = 0.0
+
+
+def _record_progress(line: str, state: _DownloadState, job: Job) -> None:
+    pct = parse_progress(line)
+    if pct is None:
+        return
+    if state.last_pct > 0.05 and pct + 0.1 < state.last_pct:
+        job.update(part=job.part + 1)
+    state.last_pct = pct
+    job.update(progress=pct)
+
+
+def _record_log_line(line: str, state: _DownloadState) -> None:
+    state.tail.append(line)
+    if line.startswith("ERROR"):
+        state.errors.append(line)
+    elif line.startswith("WARNING"):
+        state.warnings.append(line)
+
+
+def _consume_ytdlp_line(line: str, state: _DownloadState, job: Job, state_dir: Path) -> None:
+    if line.startswith("TSPROG"):
+        _record_progress(line, state, job)
+    elif line.startswith("TSFILE "):
+        state.file_path = Path(line.removeprefix("TSFILE "))
+    elif line.startswith("TSPLAN "):
+        state.planned_path = Path(line.removeprefix("TSPLAN "))
+    elif line.startswith("TSMETA "):
+        parsed = json.loads(line.removeprefix("TSMETA "))
+        if not isinstance(parsed, dict):
+            raise JobError("yt-dlp returned non-object metadata")
+        state.meta = parsed
+    elif line.startswith(("[Merger]", "[ExtractAudio]", "[Fixup")):
+        _update_job_state(job, state_dir, state="processing")
+    elif line.startswith("[download] Destination:") and state.last_pct > 0.05:
+        job.update(part=job.part + 1)
+        state.last_pct = 0.0
+    elif line:
+        _record_log_line(line, state)
+
+
+def _update_job_state(job: Job, state_dir: Path, **changes: object) -> None:
+    job.update(**changes)
+    try:
+        save_job(job, state_dir)
+    except OSError as exc:
+        _log(f"could not save job {job.id}: {exc}")
+
+
 def run_download(job: Job, config: Config) -> tuple[Path, dict]:
+    config.out_dir.mkdir(parents=True, exist_ok=True)
     args = ytdlp_args(job.spec, config.out_dir, config.ytdlp, config.node)
-    tail: deque[str] = deque(maxlen=15)
-    file_path = meta = None
-    last = 0.0
-    job.update(state="downloading", progress=0.0)
+    dl = _DownloadState()
+    timed_out = threading.Event()
+    _update_job_state(job, config.state_dir, state="downloading", progress=0.0)
     with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1) as proc:
-        for raw in proc.stdout or ():
-            line = raw.strip()
-            if line.startswith("TSPROG"):
-                pct = parse_progress(line)
-                if pct is None:
-                    continue
-                if pct + 0.5 < last:  # a new stream (audio after video) restarted at 0
-                    job.update(part=job.part + 1)
-                last = pct
-                job.update(progress=pct, state="processing" if pct >= 1.0 else "downloading")
-            elif line.startswith("TSFILE "):
-                file_path = Path(line.removeprefix("TSFILE "))
-            elif line.startswith("TSMETA "):
-                meta = json.loads(line.removeprefix("TSMETA "))
-            elif line:
-                tail.append(line)
-    if proc.returncode != 0 or file_path is None or meta is None:
-        errors = [ln for ln in tail if ln.startswith("ERROR")] or list(tail)[-3:]
-        raise JobError("yt-dlp failed: " + (" | ".join(errors) or f"exit code {proc.returncode}"))
-    return file_path, meta
+        timer = threading.Timer(config.download_timeout_s, lambda: (timed_out.set(), _kill_proc(proc)))
+        timer.daemon = True
+        timer.start()
+        try:
+            for raw in proc.stdout or ():
+                _consume_ytdlp_line(strip_ansi(raw).strip(), dl, job, config.state_dir)
+        except json.JSONDecodeError as exc:
+            _kill_proc(proc)
+            raise JobError(f"yt-dlp returned invalid metadata JSON: {exc}") from exc
+        except Exception:
+            _kill_proc(proc)
+            raise
+        finally:
+            timer.cancel()
+    if timed_out.is_set():
+        raise JobError(f"yt-dlp timed out after {config.download_timeout_s}s")
+    if proc.returncode == 0 and dl.file_path is None:
+        dl.file_path = _resolve_skipped_file(dl.planned_path, config.out_dir, job.spec.mode)
+    if proc.returncode == 0 and dl.file_path is not None and not dl.file_path.is_absolute():
+        dl.file_path = config.out_dir / dl.file_path
+    if proc.returncode != 0 or dl.file_path is None or dl.meta is None:
+        error_lines = list(dl.errors) or list(dl.warnings) or list(dl.tail)[-3:]
+        raw_msg = " | ".join(error_lines) or f"exit code {proc.returncode}"
+        raise JobError(f"yt-dlp failed: {classify_ytdlp_error(raw_msg)}")
+    return dl.file_path, dl.meta
 
 
-def extract_audio(video: Path, workdir: Path) -> Path:
+def extract_audio(video: Path, workdir: Path, ffmpeg: str = "ffmpeg", timeout: int = FFMPEG_TIMEOUT_S) -> Path:
+    workdir.mkdir(parents=True, exist_ok=True)
     target = workdir / f"{video.stem}.m4a"
-    proc = subprocess.run(
-        ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-i", str(video), "-vn", "-c:a", "copy", str(target)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise JobError(f"ffmpeg audio extraction failed: {proc.stderr.strip()[-300:]}")
+    base = [ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-i", str(video), "-vn"]
+    try:
+        proc = subprocess.run(
+            [*base, "-c:a", "copy", str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+        if proc.returncode != 0:
+            proc = subprocess.run(
+                [*base, "-c:a", "aac", "-b:a", "128k", str(target)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout,
+            )
+    except subprocess.TimeoutExpired as exc:
+        raise JobError(f"ffmpeg audio extraction timed out after {timeout}s") from exc
+    if proc.returncode != 0 or not target.exists() or target.stat().st_size == 0:
+        raise JobError(f"ffmpeg audio extraction failed: {proc.stderr.strip()[-300:] or 'empty output'}")
     return target
 
 
@@ -382,19 +578,28 @@ def http_json(url: str, *, data: bytes | None = None, headers: dict | None = Non
     request = urllib.request.Request(url, data=data, headers=headers or {}, method="POST" if data else "GET")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as resp:
-            return json.load(resp)
+            raw = resp.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode(errors="replace")[:300]
         raise JobError(f"TypeWhisper HTTP {exc.code}: {detail}") from exc
     except (urllib.error.URLError, TimeoutError) as exc:
         raise JobError(f"TypeWhisper not reachable at {url}: {exc}") from exc
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise JobError(f"TypeWhisper returned invalid JSON from {url}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise JobError(f"TypeWhisper returned unexpected JSON type ({type(payload).__name__}) from {url}")
+    return payload
 
 
 def transcribe(audio: Path, spec: JobSpec, config: Config) -> dict:
     size = audio.stat().st_size
     if size > TYPEWHISPER_MAX_BYTES:
         raise JobError(f"audio is {size / 2**20:.0f} MiB; TypeWhisper accepts at most 256 MiB")
-    body, content_type = encode_multipart(typewhisper_fields(spec), "file", audio.name, audio.read_bytes(), "audio/mp4")
+    body, content_type = encode_multipart(
+        typewhisper_fields(spec), "file", audio.name, audio.read_bytes(), audio_content_type(audio)
+    )
     return http_json(
         transcribe_url(config.typewhisper),
         data=body,
@@ -403,28 +608,36 @@ def transcribe(audio: Path, spec: JobSpec, config: Config) -> dict:
     )
 
 
-def run_job(job: Job, config: Config, tracker: IdleTracker) -> None:
-    tracker.job_started()
+def run_job(job: Job, config: Config, tracker: IdleTracker, *, started: bool = False) -> None:
+    if not started:
+        tracker.job_started()
     try:
         media, meta = run_download(job, config)
-        job.update(state="processing", file=str(media), progress=1.0)
+        _update_job_state(job, config.state_dir, state="processing", file=str(media), progress=1.0)
         if job.spec.transcribe:
-            job.update(state="transcribing", progress=None)
+            _update_job_state(job, config.state_dir, state="transcribing", progress=None)
             with tempfile.TemporaryDirectory(prefix="tubescribe-") as tmp:
-                audio = media if job.spec.mode == "audio" else extract_audio(media, Path(tmp))
+                audio = (
+                    media
+                    if job.spec.mode == "audio"
+                    else extract_audio(media, Path(tmp), ffmpeg=config.ffmpeg, timeout=config.ffmpeg_timeout_s)
+                )
                 result = transcribe(audio, job.spec, config)
             transcript = media.with_suffix(".md")
             transcript.write_text(render_markdown(meta, result), encoding="utf-8")
             job.update(transcript=str(transcript))
         job.update(state="done")
-    except (JobError, OSError, json.JSONDecodeError) as exc:
+    except JobError as exc:
         job.update(state="error", error=str(exc))
-        print(f"[tubescribe] job {job.id} failed: {exc}", file=sys.stderr)
+        _log(f"job {job.id} failed: {exc}")
+    except Exception as exc:
+        job.update(state="error", error=f"unexpected error: {exc}")
+        _log(f"job {job.id} crashed: {exc!r}")
     finally:
         try:
             save_job(job, config.state_dir)
         except OSError as exc:
-            print(f"[tubescribe] could not save job {job.id}: {exc}", file=sys.stderr)
+            _log(f"could not save job {job.id}: {exc}")
         tracker.job_finished(time.monotonic())
 
 
@@ -439,6 +652,7 @@ class Server(ThreadingHTTPServer):
             super().__init__(("127.0.0.1", config.port), Handler)
         else:
             super().__init__(sock.getsockname(), Handler, bind_and_activate=False)
+            self.socket.close()
             self.socket = sock
         self.config = config
         self.jobs: dict[str, Job] = {}
@@ -454,6 +668,8 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(fmt, *args)
 
     def send_json(self, status: int, payload: object) -> None:
+        if status >= 400:
+            _log(f"{self.command} {urlsplit(self.path).path} -> {int(status)}: {payload}")
         body = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -482,21 +698,42 @@ class Handler(BaseHTTPRequestHandler):
             status, payload = HTTPStatus.BAD_REQUEST, {"error": str(exc)}
         except JobError as exc:
             status, payload = HTTPStatus.BAD_GATEWAY, {"error": str(exc)}
+        except Exception as exc:
+            _log(f"unexpected GET {url.path} error: {exc!r}")
+            status, payload = HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal server error"}
         self.send_json(status, payload)
 
     def route_get(self, path: str) -> tuple[int, object]:
         config = self.server.config
         if path == "/health":
-            return HTTPStatus.OK, {"ok": True, "out_dir": str(config.out_dir), "node": bool(config.node)}
+            return HTTPStatus.OK, {
+                "ok": True,
+                "out_dir": str(config.out_dir),
+                "node": bool(config.node),
+                "ffmpeg": bool(shutil.which(config.ffmpeg)),
+                "ytdlp": bool(shutil.which(config.ytdlp)),
+            }
         if path == "/models":
             # Proxied because TypeWhisper rejects requests that carry a web page's Origin (Safari adds one).
             return HTTPStatus.OK, {"models": summarize_models(http_json(f"{config.typewhisper}/v1/models"))}
         if path.startswith("/jobs/"):
             job_id = path.removeprefix("/jobs/")
             job = self.server.jobs.get(job_id)
-            data = job.to_dict() if job else load_job(job_id, config.state_dir)
+            if job is not None:
+                return HTTPStatus.OK, job.to_dict()
+            data = load_job(job_id, config.state_dir)
             if data is None:
                 return HTTPStatus.NOT_FOUND, {"error": "unknown job"}
+            if data.get("state") in ACTIVE_STATES:
+                data["state"] = "error"
+                data["error"] = "Helper restarted before the job finished (interrupted)."
+                try:
+                    target = config.state_dir / f"{job_id}.json"
+                    tmp = config.state_dir / f"{job_id}.json.tmp"
+                    tmp.write_text(json.dumps(data), encoding="utf-8")
+                    tmp.replace(target)
+                except OSError as exc:
+                    _log(f"could not update stale job {job_id}: {exc}")
             return HTTPStatus.OK, data
         return HTTPStatus.NOT_FOUND, {"error": "not found"}
 
@@ -507,20 +744,38 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
             return
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length > 10_000:
-                raise BadRequest("request body too large")
+            length = parse_content_length(self.headers.get("Content-Length"))
             try:
                 body = json.loads(self.rfile.read(length) or b"null")
-            except json.JSONDecodeError as exc:
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise BadRequest(f"invalid JSON: {exc}") from exc
             spec = parse_job_request(body)
         except BadRequest as exc:
             self.send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
+        except Exception as exc:
+            _log(f"unexpected POST /jobs error: {exc!r}")
+            self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal server error"})
+            return
         job = Job(id=uuid.uuid4().hex, spec=spec)
         self.server.jobs[job.id] = job
-        threading.Thread(target=run_job, args=(job, self.server.config, self.server.tracker), daemon=True).start()
+        try:
+            save_job(job, self.server.config.state_dir)
+        except OSError as exc:
+            _log(f"could not save new job {job.id}: {exc}")
+        self.server.tracker.job_started()
+        try:
+            threading.Thread(
+                target=run_job,
+                args=(job, self.server.config, self.server.tracker),
+                kwargs={"started": True},
+                daemon=True,
+            ).start()
+        except Exception as exc:
+            self.server.tracker.job_finished(time.monotonic())
+            job.update(state="error", error=f"failed to start job: {exc}")
+            self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "failed to start job"})
+            return
         self.send_json(HTTPStatus.ACCEPTED, {"id": job.id})
 
 
@@ -530,11 +785,13 @@ def make_server(config: Config, sock: socket.socket | None = None) -> Server:
 
 def config_from_env() -> Config:
     ytdlp = os.environ.get("TUBESCRIBE_YTDLP") or shutil.which("yt-dlp") or str(Path.home() / ".local/bin/yt-dlp")
+    ffmpeg = os.environ.get("TUBESCRIBE_FFMPEG") or shutil.which("ffmpeg") or "ffmpeg"
     return Config(
         port=int(os.environ.get("TUBESCRIBE_PORT", "8977")),
         out_dir=Path(os.environ.get("TUBESCRIBE_OUT_DIR", Path.home() / "Downloads")).expanduser(),
         typewhisper=os.environ.get("TUBESCRIBE_TYPEWHISPER", "http://127.0.0.1:8978").rstrip("/"),
         ytdlp=ytdlp,
+        ffmpeg=ffmpeg,
         node=os.environ.get("TUBESCRIBE_NODE") or shutil.which("node"),
         state_dir=Path.home() / "Library/Caches/tubescribe/jobs",
     )
@@ -544,7 +801,15 @@ def plist_path() -> Path:
     return Path.home() / "Library/LaunchAgents" / f"{AGENT_LABEL}.plist"
 
 
-AGENT_SETTINGS = ("TUBESCRIBE_PORT", "TUBESCRIBE_OUT_DIR", "TUBESCRIBE_TYPEWHISPER")
+AGENT_SETTINGS = (
+    "TUBESCRIBE_PORT",
+    "TUBESCRIBE_OUT_DIR",
+    "TUBESCRIBE_TYPEWHISPER",
+    "TUBESCRIBE_YTDLP",
+    "TUBESCRIBE_NODE",
+    "TUBESCRIBE_FFMPEG",
+    "TUBESCRIBE_VERBOSE",
+)
 
 
 def agent_env(binary_dirs: list[str], environ: Mapping[str, str]) -> dict[str, str]:
@@ -558,15 +823,20 @@ def launchctl(*args: str) -> subprocess.CompletedProcess:
 
 
 def install(config: Config) -> None:
-    binaries = {name: shutil.which(name) for name in ("uv", "ffmpeg", "node")} | {"yt-dlp": config.ytdlp}
+    binaries = {
+        "uv": shutil.which("uv"),
+        "ffmpeg": config.ffmpeg,
+        "node": config.node or shutil.which("node"),
+        "yt-dlp": config.ytdlp,
+    }
     missing = [name for name, path in binaries.items() if not path or not shutil.which(path)]
     if missing:
         sys.exit(f"[tubescribe] missing required binaries on PATH: {', '.join(missing)}")
-    dirs = [str(Path(path).parent) for path in binaries.values()]
+    dirs = [str(Path(path).parent) for path in binaries.values() if path]
     env = agent_env(dirs, os.environ)
     # launchd hands its socket only to the process it spawned, so the agent must exec Python directly, not `uv run`.
     found = subprocess.run(
-        [binaries["uv"], "python", "find", "--no-project", "--system", "3.12"],
+        [binaries["uv"], "python", "find", "--no-project", "3.12"],
         capture_output=True,
         text=True,
         check=False,
@@ -607,12 +877,17 @@ def serve(config: Config) -> None:
         server.shutdown()
 
     threading.Thread(target=exit_when_idle, daemon=True).start()
-    print(f"[tubescribe] started on demand, saving to {config.out_dir}", file=sys.stderr)
+    _log(
+        f"started on demand, out_dir={config.out_dir}, "
+        f"ytdlp={bool(shutil.which(config.ytdlp))}, "
+        f"ffmpeg={bool(shutil.which(config.ffmpeg))}, "
+        f"node={bool(config.node)}"
+    )
     try:
         server.serve_forever()
     finally:
         server.server_close()
-    print("[tubescribe] idle, exiting", file=sys.stderr)
+    _log("idle, exiting")
 
 
 def main() -> None:

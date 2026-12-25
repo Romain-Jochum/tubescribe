@@ -16,6 +16,7 @@
 // @grant        GM.xmlHttpRequest
 // @grant        GM.getValue
 // @grant        GM.setValue
+// @connect      127.0.0.1
 // ==/UserScript==
 
 (() => {
@@ -28,6 +29,8 @@
   const MENU_ID = 'ytp-tw-menu';
   const EDGE_PX = 12; // gap between the menu and the player / window edges
   const POLL_MS = 1000;
+  const MAX_POLL_RETRIES = 5;
+  const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/;
   // Must match DEFINITIONS in helper/tubescribe.py.
   const DEFINITIONS = [2160, 1440, 1080, 720, 480, 360, 240, 144];
   const DEFINITION_LABELS = { 2160: '2160p (4K)', 1440: '1440p (2K)' };
@@ -52,6 +55,13 @@
     job: null, // helper job dict, or a local { state: 'error', error } before the helper accepted it
   };
   const playerInfoCache = new Map();
+  const jobsByVideo = new Map();
+  const startingVideos = new Set();
+  let pollToken = 0;
+  let retryTimer = null;
+  let playerObserver = null;
+  let observedPlayer = null;
+  let observerQueued = false;
 
   // ------------------------------------------------------------ helper HTTP
 
@@ -60,10 +70,14 @@
       const maybePromise = GM.xmlHttpRequest({
         method,
         url: HELPER + path,
-        headers: { 'X-Tubescribe': '1', 'Content-Type': 'application/json' },
+        headers: body === undefined ? { 'X-Tubescribe': '1' } : { 'X-Tubescribe': '1', 'Content-Type': 'application/json' },
         data: body === undefined ? undefined : JSON.stringify(body),
         timeout: 30000,
         onload: (resp) => {
+          if (resp.status === 0) {
+            reject(Object.assign(new Error(`Helper not reachable. ${INSTALL_HINT}`), { status: 0, transient: true }));
+            return;
+          }
           let data;
           try {
             data = JSON.parse(resp.responseText);
@@ -71,11 +85,16 @@
             reject(new Error(`Helper sent non-JSON (HTTP ${resp.status})`));
             return;
           }
-          if (resp.status >= 400) reject(Object.assign(new Error(data.error || `HTTP ${resp.status}`), { status: resp.status }));
+          if (resp.status >= 400) reject(Object.assign(new Error(data?.error || `HTTP ${resp.status}`), { status: resp.status }));
           else resolve(data);
         },
-        onerror: () => reject(new Error(`Helper not reachable. ${INSTALL_HINT}`)),
-        ontimeout: () => reject(new Error('Helper timed out')),
+        onerror: (resp) => {
+          const detail = resp?.error || resp?.statusText;
+          const message = detail ? `Helper request failed: ${detail}` : `Helper not reachable. ${INSTALL_HINT}`;
+          reject(Object.assign(new Error(message), { status: 0, transient: true }));
+        },
+        ontimeout: () => reject(Object.assign(new Error('Helper timed out'), { transient: true })),
+        onabort: () => reject(Object.assign(new Error('Helper request aborted'), { transient: true })),
       });
       // Newer quoid/userscripts versions also return a Promise; the callbacks above already handle errors.
       if (maybePromise && typeof maybePromise.catch === 'function') maybePromise.catch(() => {});
@@ -86,29 +105,31 @@
 
   /** The ytInitialPlayerResponse object embedded in a watch page, if it belongs to videoId. */
   function extractPlayerResponse(source, videoId) {
-    const marker = 'ytInitialPlayerResponse = ';
-    const at = source.indexOf(marker);
-    const start = at < 0 ? -1 : source.indexOf('{', at + marker.length);
-    if (start < 0) return null;
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    for (let i = start; i < source.length; i++) {
-      const c = source[i];
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (c === '\\') escaped = true;
-        else if (c === '"') inString = false;
-      } else if (c === '"') {
-        inString = true;
-      } else if (c === '{') {
-        depth++;
-      } else if (c === '}' && --depth === 0) {
-        try {
-          const response = JSON.parse(source.slice(start, i + 1));
-          return response?.videoDetails?.videoId === videoId ? response : null;
-        } catch {
-          return null;
+    const marker = /ytInitialPlayerResponse\s*=\s*\{/g;
+    let match;
+    while ((match = marker.exec(source)) !== null) {
+      const start = match.index + match[0].length - 1;
+      let depth = 0;
+      let inString = false;
+      let escaped = false;
+      for (let i = start; i < source.length; i++) {
+        const c = source[i];
+        if (inString) {
+          if (escaped) escaped = false;
+          else if (c === '\\') escaped = true;
+          else if (c === '"') inString = false;
+        } else if (c === '"') {
+          inString = true;
+        } else if (c === '{') {
+          depth++;
+        } else if (c === '}' && --depth === 0) {
+          try {
+            const response = JSON.parse(source.slice(start, i + 1));
+            if (response?.videoDetails?.videoId === videoId) return response;
+          } catch {
+            // Try subsequent assignments in the same script.
+          }
+          break;
         }
       }
     }
@@ -140,6 +161,12 @@
     }
     const sizes = audio ? { audio } : {};
     for (const [quality, { size }] of best) sizes[quality] = size + audio;
+    for (const f of data.formats || []) {
+      const quality = qualityOf(f);
+      if (!quality || sizes[quality] !== undefined) continue;
+      const size = bytes(f);
+      if (size > 0) sizes[quality] = size;
+    }
     return sizes;
   }
 
@@ -163,22 +190,25 @@
       if (response) return playerInfo(response);
     }
     const resp = await fetch(`/watch?v=${videoId}`, { credentials: 'include' });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching /watch`);
     return playerInfo(extractPlayerResponse(await resp.text(), videoId));
   }
 
   async function loadDefinitions() {
     const videoId = view.videoId;
     if (!videoId) return;
-    if (!playerInfoCache.has(videoId)) {
+    let info = playerInfoCache.get(videoId);
+    if (!info) {
       try {
-        playerInfoCache.set(videoId, await readPlayerInfo(videoId));
+        info = await readPlayerInfo(videoId);
+        if (info.definitions.length > 0) playerInfoCache.set(videoId, info);
       } catch (error) {
         console.error('[tubescribe] reading the player response failed', error);
-        playerInfoCache.set(videoId, { definitions: [], sizes: {} });
+        info = { definitions: [], sizes: {} };
       }
     }
     if (view.videoId !== videoId) return;
-    ({ definitions: view.definitions, sizes: view.sizes } = playerInfoCache.get(videoId));
+    ({ definitions: view.definitions, sizes: view.sizes } = info);
     render();
   }
 
@@ -256,10 +286,35 @@
 
   // ------------------------------------------------------------ labels
 
+  function parseVideoId(pathname, search) {
+    if (pathname === '/watch') {
+      const id = new URLSearchParams(search).get('v');
+      return id && VIDEO_ID_RE.test(id) ? id : null;
+    }
+    const live = /^\/live\/([A-Za-z0-9_-]{11})\/?$/.exec(pathname || '');
+    return live ? live[1] : null;
+  }
+
+  function parseActiveJob(stored) {
+    if (typeof stored === 'string' && stored.length > 0) return { id: stored, videoId: null };
+    if (stored && typeof stored === 'object' && typeof stored.id === 'string' && stored.id.length > 0) {
+      const videoId = typeof stored.videoId === 'string' && VIDEO_ID_RE.test(stored.videoId) ? stored.videoId : null;
+      return { id: stored.id, videoId };
+    }
+    return null;
+  }
+
+  function shouldRetryPoll(error, attempts) {
+    if (attempts >= MAX_POLL_RETRIES) return false;
+    if (error?.status === 404) return false;
+    if (typeof error?.status === 'number' && error.status >= 400 && error.status < 500) {
+      return error.status === 408 || error.status === 429;
+    }
+    return true;
+  }
+
   function currentVideoId() {
-    if (location.pathname !== '/watch') return null;
-    const id = new URLSearchParams(location.search).get('v');
-    return id && /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    return parseVideoId(location.pathname, location.search);
   }
 
   const definitionLabel = (value) =>
@@ -346,13 +401,24 @@
       ]),
       startJob,
     );
-    return [
+    const rows = [
       selectorRow('Definition', definitionValue(), () => openPanel('mode')),
       toggleRow('Transcribe (.md)', prefs.transcribe, () => setPref('transcribe', !prefs.transcribe)),
       selectorRow('Model', modelLabel(), () => openPanel('model'), view.modelsError ?? undefined),
       selectorRow('Language', LANGUAGES.find((l) => l.value === prefs.language).label, () => openPanel('language')),
       action,
     ];
+    if (job?.state === 'error' && job.error) {
+      const errRow = infoRow(job.error);
+      errRow.style.height = 'auto';
+      errRow.style.lineHeight = '1.35';
+      errRow.style.padding = '6px 16px';
+      errRow.style.whiteSpace = 'normal';
+      errRow.style.overflowWrap = 'anywhere';
+      errRow.style.color = '#ff8a80';
+      rows.push(errRow);
+    }
+    return rows;
   }
 
   function subHeader(kind) {
@@ -407,6 +473,7 @@
     list.style.overflowY = 'auto';
     list.style.overflowX = 'hidden';
     requestAnimationFrame(() => {
+      if (!isOpen() || !panel.isConnected) return;
       const playerRect = player.getBoundingClientRect();
       const minLeft = Math.max(playerRect.left, 0) + EDGE_PX;
       const maxRight = Math.min(playerRect.right, document.documentElement.clientWidth) - EDGE_PX;
@@ -445,7 +512,9 @@
 
   function setPref(key, value) {
     prefs[key] = value;
-    GM.setValue(key, value);
+    Promise.resolve(GM.setValue(key, value)).catch((error) => {
+      console.error(`[tubescribe] saving preference ${key} failed:`, error);
+    });
     render();
   }
 
@@ -455,7 +524,10 @@
     getMenu()?.querySelector('[tabindex="0"]')?.focus({ preventScroll: true });
   }
 
-  const isOpen = () => getMenu()?.style.display === '';
+  const isOpen = () => {
+    const menu = getMenu();
+    return Boolean(menu && menu.style.display !== 'none');
+  };
 
   function openMenu() {
     const menu = getMenu();
@@ -476,46 +548,98 @@
   }
 
   async function startJob() {
-    if (view.job && ACTIVE_STATES.has(view.job.state)) return;
     const videoId = view.videoId;
-    if (!videoId) return;
-    const model = prefs.transcribe ? effectiveModel() : null;
-    if (prefs.transcribe && !model) {
-      view.job = { state: 'error', error: view.modelsError || 'No TypeWhisper model available' };
-      render();
-      return;
-    }
-    view.job = { state: 'queued', progress: null, part: 1 };
-    render();
+    if (!videoId || startingVideos.has(videoId)) return;
+    const existing = jobsByVideo.get(videoId) || view.job;
+    if (existing && ACTIVE_STATES.has(existing.state)) return;
+    const mode = effectiveMode();
+    startingVideos.add(videoId);
     try {
+      if (prefs.transcribe && !view.models && !view.modelsError) await loadModels();
+      const model = prefs.transcribe ? effectiveModel() : null;
+      if (prefs.transcribe && !model) {
+        const errJob = { state: 'error', error: view.modelsError || 'No TypeWhisper model available' };
+        jobsByVideo.set(videoId, errJob);
+        if (view.videoId === videoId) view.job = errJob;
+        render();
+        return;
+      }
+      const queued = { state: 'queued', progress: null, part: 1 };
+      jobsByVideo.set(videoId, queued);
+      if (view.videoId === videoId) view.job = queued;
+      render();
       const { id } = await helper('POST', '/jobs', {
         video_id: videoId,
-        mode: effectiveMode(),
+        mode,
         transcribe: prefs.transcribe,
         model,
         language: prefs.language,
       });
-      await GM.setValue('activeJob', id);
-      pollJob(id);
+      await GM.setValue('activeJob', { id, videoId });
+      pollJob(id, videoId).catch((error) => console.error('[tubescribe] polling failed:', error));
     } catch (error) {
-      view.job = { state: 'error', error: error.message };
+      const errJob = { state: 'error', error: error.message };
+      jobsByVideo.set(videoId, errJob);
+      if (view.videoId === videoId) view.job = errJob;
       render();
+    } finally {
+      startingVideos.delete(videoId);
     }
   }
 
   /** Follows a job until it ends; also resumes after a reload or a Safari restart via the stored job id. */
-  async function pollJob(id) {
-    view.job = { ...(view.job || {}), id };
-    while (view.job?.id === id) {
-      try {
-        view.job = await helper('GET', `/jobs/${id}`);
-      } catch (error) {
-        view.job = error.status === 404 ? null : { id, state: 'error', error: error.message };
+  async function pollJob(id, initialVideoId = null) {
+    const token = ++pollToken;
+    let videoId = initialVideoId;
+    let retries = 0;
+    const setJob = (next) => {
+      if (videoId) {
+        if (next) jobsByVideo.set(videoId, next);
+        else jobsByVideo.delete(videoId);
       }
+      if (view.videoId === videoId && videoId !== null) view.job = next;
+    };
+    const clearStored = async () => {
+      try {
+        const stored = parseActiveJob(await GM.getValue('activeJob', null));
+        if (stored?.id === id) await GM.setValue('activeJob', null);
+      } catch (error) {
+        console.error('[tubescribe] clearing activeJob failed:', error);
+      }
+    };
+    const initial = (videoId && jobsByVideo.get(videoId)) || { state: 'queued', progress: null, part: 1 };
+    setJob({ ...initial, id });
+    while (token === pollToken) {
+      let data = null;
+      let pollError = null;
+      try {
+        data = await helper('GET', `/jobs/${id}`);
+        retries = 0;
+      } catch (error) {
+        pollError = error;
+      }
+      if (token !== pollToken) return;
+      if (pollError) {
+        if (shouldRetryPoll(pollError, retries)) {
+          retries++;
+          await new Promise((resolve) => setTimeout(resolve, Math.min(5000, 1000 * retries)));
+          continue;
+        }
+        const finalJob = pollError.status === 404 ? null : { id, state: 'error', error: pollError.message };
+        setJob(finalJob);
+        if (finalJob?.state === 'error') console.error('[tubescribe]', finalJob.error);
+        render();
+        await clearStored();
+        return;
+      }
+      if (!videoId && typeof data?.spec?.video_id === 'string' && VIDEO_ID_RE.test(data.spec.video_id)) {
+        videoId = data.spec.video_id;
+      }
+      setJob(data);
       render();
-      if (!view.job || !ACTIVE_STATES.has(view.job.state)) {
-        if (view.job?.state === 'error') console.error('[tubescribe]', view.job.error);
-        if ((await GM.getValue('activeJob', null)) === id) await GM.setValue('activeJob', null);
+      if (!data || !ACTIVE_STATES.has(data.state)) {
+        if (data?.state === 'error') console.error('[tubescribe]', data.error);
+        await clearStored();
         return;
       }
       await new Promise((resolve) => setTimeout(resolve, POLL_MS));
@@ -591,6 +715,33 @@
     return menu;
   }
 
+  function bindPlayerObserver(player) {
+    if (observedPlayer === player && playerObserver) return;
+    playerObserver?.disconnect();
+    observedPlayer = player;
+    playerObserver = new MutationObserver(() => {
+      if (!player.isConnected) {
+        playerObserver?.disconnect();
+        playerObserver = null;
+        observedPlayer = null;
+        return;
+      }
+      if (observerQueued) return;
+      observerQueued = true;
+      requestAnimationFrame(() => {
+        observerQueued = false;
+        if (!player.isConnected) return;
+        const controls = player.querySelector('.ytp-chrome-bottom .ytp-chrome-controls .ytp-right-controls');
+        const button = document.getElementById(BUTTON_ID);
+        const menu = getMenu();
+        const missingButton = Boolean(controls && (!button || !controls.contains(button)));
+        const missingMenu = !menu || !player.contains(menu);
+        if (missingButton || missingMenu) ensureUi();
+      });
+    });
+    playerObserver.observe(player, { childList: true, subtree: true });
+  }
+
   function ensureUi() {
     const player = document.getElementById('movie_player');
     const controls = player?.querySelector('.ytp-chrome-bottom .ytp-chrome-controls .ytp-right-controls');
@@ -599,6 +750,7 @@
       view.videoId = videoId;
       view.definitions = null;
       view.sizes = {};
+      view.job = videoId ? jobsByVideo.get(videoId) || null : null;
       if (isOpen()) loadDefinitions();
     }
     if (!player || !controls) return false;
@@ -620,17 +772,30 @@
       player.append(menu);
     }
     if (!videoId) closeMenu();
+    bindPlayerObserver(player);
     return true;
   }
 
   function ensureUiWithRetry(attempts = 40) {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     if (ensureUi() || attempts <= 0) return;
-    setTimeout(() => ensureUiWithRetry(attempts - 1), 250);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      ensureUiWithRetry(attempts - 1);
+    }, 250);
   }
 
   async function init() {
     for (const key of Object.keys(prefs)) prefs[key] = await GM.getValue(key, prefs[key]);
-    document.addEventListener('yt-navigate-finish', () => ensureUiWithRetry());
+    document.addEventListener('yt-navigate-finish', () => {
+      playerObserver?.disconnect();
+      playerObserver = null;
+      observedPlayer = null;
+      ensureUiWithRetry();
+    });
     document.addEventListener(
       'click',
       (event) => {
@@ -643,12 +808,21 @@
     );
     window.addEventListener('resize', () => isOpen() && render());
     ensureUiWithRetry();
-    const activeJob = await GM.getValue('activeJob', null);
-    if (activeJob) pollJob(activeJob);
+    const activeJob = parseActiveJob(await GM.getValue('activeJob', null));
+    if (activeJob) {
+      pollJob(activeJob.id, activeJob.videoId).catch((error) => console.error('[tubescribe] polling failed:', error));
+    }
   }
 
   if (typeof module === 'object' && module.exports) {
-    module.exports = { extractPlayerResponse, streamSizes, formatBytes }; // unit tests: node --test tests/*.test.js
+    module.exports = {
+      extractPlayerResponse,
+      streamSizes,
+      formatBytes,
+      parseVideoId,
+      parseActiveJob,
+      shouldRetryPoll,
+    }; // unit tests: node --test tests/*.test.js
     return;
   }
   init();

@@ -3,12 +3,16 @@
 import http.client
 import json
 import plistlib
+import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
 from email.parser import BytesParser
 from email.policy import HTTP
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import tubescribe as h
 
@@ -62,9 +66,17 @@ class YtdlpArgsTest(unittest.TestCase):
         self.assertEqual(args[0], "yt-dlp")
         self.assertEqual(args[-1], "https://www.youtube.com/watch?v=aqz-KE-bpKQ")
         joined = " ".join(args)
-        self.assertIn("-f ba[ext=m4a]/ba -x --audio-format m4a", joined)
+        self.assertIn("-f ba[ext=m4a]/ba/b -x --audio-format m4a", joined)
         self.assertIn("--js-runtimes node:/bin/node", joined)
+        self.assertIn("--no-color", joined)
+        self.assertIn("--no-simulate", joined)
+        self.assertIn("--socket-timeout 30", joined)
+        self.assertIn("--retries 3", joined)
+        self.assertIn("--fragment-retries 3", joined)
+        self.assertIn("--file-access-retries 3", joined)
+        self.assertIn("TSPLAN %(filename)s", joined)
         self.assertIn("-P /out", joined)
+        self.assertNotIn("--remote-components", joined)
 
     def test_video_mode_sorts_by_resolution_cap(self):
         args = h.ytdlp_args(h.parse_job_request(valid_body(mode="2160")), Path("/out"), "yt-dlp", None)
@@ -138,6 +150,17 @@ class RenderMarkdownTest(unittest.TestCase):
         result = {"text": "a b", "segments": [{"start": 0, "text": " a"}, {"start": 65.4, "text": "b "}]}
         md = h.render_markdown(META, result)
         self.assertIn("[0:00:00] a\n\n[0:01:05] b\n", md)
+
+    def test_handles_malformed_duration_and_segment_start(self):
+        meta = {**META, "duration": "not-a-number"}
+        result = {"text": "fallback", "segments": [{"start": None, "text": "hi"}, {"start": "bad", "text": "there"}]}
+        md = h.render_markdown(meta, result)
+        self.assertIn("[0:00:00] hi\n\n[0:00:00] there\n", md)
+        self.assertNotIn("Duration:", md)
+
+    def test_handles_non_dict_inputs(self):
+        md = h.render_markdown({}, None)
+        self.assertIn("_(TypeWhisper returned no text)_", md)
 
 
 class JobToDictTest(unittest.TestCase):
@@ -225,13 +248,26 @@ class SummarizeModelsTest(unittest.TestCase):
 
 class AgentEnvTest(unittest.TestCase):
     def test_path_and_settings_passthrough(self):
-        environ = {"TUBESCRIBE_OUT_DIR": "~/Movies", "TUBESCRIBE_PORT": "9000", "HOME": "/Users/x", "SECRET": "s"}
+        environ = {
+            "TUBESCRIBE_OUT_DIR": "~/Movies",
+            "TUBESCRIBE_PORT": "9000",
+            "TUBESCRIBE_YTDLP": "/custom/yt-dlp",
+            "TUBESCRIBE_NODE": "/custom/node",
+            "TUBESCRIBE_FFMPEG": "/custom/ffmpeg",
+            "TUBESCRIBE_VERBOSE": "1",
+            "HOME": "/Users/x",
+            "SECRET": "s",
+        }
         self.assertEqual(
             h.agent_env(["/opt/homebrew/bin", "/opt/homebrew/bin", "/u/.local/bin"], environ),
             {
                 "PATH": "/opt/homebrew/bin:/u/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                 "TUBESCRIBE_OUT_DIR": "~/Movies",
                 "TUBESCRIBE_PORT": "9000",
+                "TUBESCRIBE_YTDLP": "/custom/yt-dlp",
+                "TUBESCRIBE_NODE": "/custom/node",
+                "TUBESCRIBE_FFMPEG": "/custom/ffmpeg",
+                "TUBESCRIBE_VERBOSE": "1",
             },
         )
 
@@ -285,7 +321,69 @@ class ServerTest(unittest.TestCase):
         status, data, resp = self.request("GET", "/health", {"X-Tubescribe": "1"})
         self.assertEqual(status, 200)
         self.assertTrue(data["ok"])
+        self.assertIn("ffmpeg", data)
+        self.assertIn("ytdlp", data)
         self.assertIsNone(resp.getheader("Access-Control-Allow-Origin"))
+
+    def test_bad_content_length_rejected(self):
+        for bad_len in ("abc", "-1", "10001"):
+            with self.subTest(content_length=bad_len):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+                conn.putrequest("POST", "/jobs")
+                conn.putheader("X-Tubescribe", "1")
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", bad_len)
+                conn.endheaders()
+                if bad_len == "10001":
+                    conn.send(b"x" * 10)
+                resp = conn.getresponse()
+                data = json.loads(resp.read() or b"null")
+                conn.close()
+                self.assertEqual(resp.status, 400)
+                self.assertIn("error", data)
+
+    def test_stale_active_job_on_disk_marked_error(self):
+        job = h.Job(id="d" * 32, spec=h.parse_job_request(valid_body()))
+        job.update(state="downloading", progress=0.4)
+        h.save_job(job, Path(self.tmp.name))
+        status, data, _ = self.request("GET", "/jobs/" + "d" * 32, {"X-Tubescribe": "1"})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["state"], "error")
+        self.assertIn("restarted", data["error"].lower())
+        persisted = h.load_job("d" * 32, Path(self.tmp.name))
+        self.assertEqual(persisted["state"], "error")
+
+    def test_models_non_json_or_non_dict_returns_502(self):
+        class BadTypeWhisper(BaseHTTPRequestHandler):
+            payload = b"<html>oops</html>"
+
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(self.payload)))
+                self.end_headers()
+                self.wfile.write(self.payload)
+
+        tw = ThreadingHTTPServer(("127.0.0.1", 0), BadTypeWhisper)
+        tw_port = tw.server_address[1]
+        threading.Thread(target=tw.serve_forever, daemon=True).start()
+        try:
+            self.server.config = h.Config(
+                **{**self.server.config.__dict__, "typewhisper": f"http://127.0.0.1:{tw_port}"}
+            )
+            status, data, _ = self.request("GET", "/models", {"X-Tubescribe": "1"})
+            self.assertEqual(status, 502)
+            self.assertIn("error", data)
+
+            BadTypeWhisper.payload = b"[]"
+            status, data, _ = self.request("GET", "/models", {"X-Tubescribe": "1"})
+            self.assertEqual(status, 502)
+            self.assertIn("error", data)
+        finally:
+            tw.shutdown()
+            tw.server_close()
 
     def test_bad_job_request(self):
         status, data, _ = self.request(
@@ -309,6 +407,117 @@ class ServerTest(unittest.TestCase):
     def test_unknown_job(self):
         status, _, _ = self.request("GET", "/jobs/nope", {"X-Tubescribe": "1"})
         self.assertEqual(status, 404)
+
+
+class HelperErrorUtilsTest(unittest.TestCase):
+    def test_strip_ansi(self):
+        self.assertEqual(h.strip_ansi("\x1b[0;31mERROR:\x1b[0m boom"), "ERROR: boom")
+
+    def test_classify_ytdlp_error(self):
+        dns_msg = h.classify_ytdlp_error("ERROR: [Errno 61] Connection refused")
+        self.assertIn("DNS", dns_msg)
+        self.assertIn("Connection refused", dns_msg)
+
+        bot_msg = h.classify_ytdlp_error("ERROR: Sign in to confirm you're not a bot")
+        self.assertIn("cookie", bot_msg.lower())
+
+        ejs_msg = h.classify_ytdlp_error("ERROR: HTTP Error 403: Forbidden")
+        self.assertIn("403", ejs_msg)
+
+        plain = h.classify_ytdlp_error("ERROR: video unavailable")
+        self.assertEqual(plain, "ERROR: video unavailable")
+
+    def test_parse_content_length(self):
+        self.assertEqual(h.parse_content_length(None), 0)
+        self.assertEqual(h.parse_content_length("42"), 42)
+        for bad in ("abc", "-1", "10001"):
+            with self.subTest(bad=bad), self.assertRaises(h.BadRequest):
+                h.parse_content_length(bad)
+
+    def test_audio_content_type(self):
+        self.assertEqual(h.audio_content_type(Path("a.m4a")), "audio/mp4")
+        self.assertEqual(h.audio_content_type(Path("a.mp3")), "audio/mpeg")
+        self.assertEqual(h.audio_content_type(Path("a.opus")), "audio/webm")
+        self.assertEqual(h.audio_content_type(Path("a.ogg")), "audio/ogg")
+        self.assertEqual(h.audio_content_type(Path("a.wav")), "audio/wav")
+        self.assertEqual(h.audio_content_type(Path("a.unknown")), "application/octet-stream")
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg not installed")
+class ExtractAudioIntegrationTest(unittest.TestCase):
+    def test_copy_and_opus_fallback_transcode(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            aac_mp4 = tmp / "aac.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+                    "-c:a", "aac", str(aac_mp4),
+                ],
+                check=True,
+            )  # fmt: skip
+            out1 = h.extract_audio(aac_mp4, tmp / "w1")
+            self.assertTrue(out1.exists())
+            self.assertGreater(out1.stat().st_size, 0)
+
+            opus_mkv = tmp / "opus.mkv"
+            subprocess.run(
+                [
+                    "ffmpeg", "-nostdin", "-loglevel", "error", "-y",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
+                    "-c:a", "libopus", str(opus_mkv),
+                ],
+                check=True,
+            )  # fmt: skip
+            out2 = h.extract_audio(opus_mkv, tmp / "w2")
+            self.assertTrue(out2.exists())
+            self.assertGreater(out2.stat().st_size, 0)
+
+
+class RunJobIntegrationTest(unittest.TestCase):
+    def test_unexpected_exception_transitions_to_error(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            config = h.Config(
+                port=0,
+                out_dir=tmp / "out",
+                typewhisper="http://127.0.0.1:9",
+                ytdlp="yt-dlp",
+                node=None,
+                state_dir=tmp / "state",
+            )
+            job = h.Job(id="7" * 32, spec=h.parse_job_request(valid_body(transcribe=False, model=None)))
+            tracker = h.IdleTracker(60, 0)
+            with mock.patch.object(h, "run_download", side_effect=RuntimeError("boom")):
+                h.run_job(job, config, tracker)
+            self.assertEqual(job.state, "error")
+            self.assertIn("boom", job.error)
+            self.assertEqual(h.load_job(job.id, config.state_dir)["state"], "error")
+            self.assertEqual(tracker.running, 0)
+
+    def test_transcribe_checks_size_before_reading_bytes(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            audio = tmp / "big.m4a"
+            audio.write_bytes(b"x")
+            config = h.Config(
+                port=0,
+                out_dir=tmp,
+                typewhisper="http://127.0.0.1:9",
+                ytdlp="yt-dlp",
+                node=None,
+                state_dir=tmp / "state",
+            )
+            spec = h.parse_job_request(valid_body(mode="audio"))
+            fake_stat = mock.Mock(st_size=h.TYPEWHISPER_MAX_BYTES + 1)
+            with (
+                mock.patch.object(Path, "stat", return_value=fake_stat),
+                mock.patch.object(Path, "read_bytes", side_effect=AssertionError("should not read")) as read_mock,
+                self.assertRaises(h.JobError),
+            ):
+                h.transcribe(audio, spec, config)
+            read_mock.assert_not_called()
 
 
 if __name__ == "__main__":
